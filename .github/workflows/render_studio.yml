@@ -1,0 +1,98 @@
+name: Render Unified 3D Studio
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "qa_only = fast contact sheet check | full = complete video render"
+        required: true
+        default: "qa_only"
+        type: choice
+        options:
+          - "qa_only"
+          - "full"
+      quality:
+        description: "Video resolution (only used when mode=full)"
+        required: true
+        default: "1080p"
+        type: choice
+        options:
+          - "1080p"
+          - "720p"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Extract studio ZIP (auto handles .zip or Android .7z)
+        run: |
+          mkdir -p work out
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg p7zip-full
+          if [ -f "unified_3d_studio.7z" ]; then
+            7z x -y -owork unified_3d_studio.7z
+          elif [ -f "unified_3d_studio.zip" ]; then
+            unzip -q -o unified_3d_studio.zip -d work || 7z x -y -owork unified_3d_studio.zip
+          else
+            echo "ERROR: Upload unified_3d_studio.zip (or .7z) to the repo root first!"
+            exit 1
+          fi
+          mkdir -p work/studio/vendor
+          curl -fsSL "https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js" -o work/studio/vendor/three.min.js \
+            || curl -fsSL "https://unpkg.com/three@0.147.0/build/three.min.js" -o work/studio/vendor/three.min.js
+
+      - name: Install Python & Chromium dependencies
+        run: |
+          pip install -q playwright numpy scipy pillow edge-tts
+          python -m playwright install --with-deps chromium
+
+      - name: Prepare voiceover (uses uploaded voice.mp3/wav, else free Hindi edge-tts)
+        run: |
+          mkdir -p work/voice work/audio
+          if [ -f "voice.wav" ]; then
+            ffmpeg -y -i voice.wav -ar 48000 -ac 1 work/voice/voice.wav
+          elif [ -f "voice.mp3" ]; then
+            ffmpeg -y -i voice.mp3 -ar 48000 -ac 1 work/voice/voice.wav
+          else
+            cd work && python3 scripts/generate_hindi_voice.py
+          fi
+          cd work && python3 audio/mix.py voice/voice.wav audio/final_mix.wav
+
+      - name: Stage-1 QA & Contact Sheet Check
+        id: qa
+        run: |
+          DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 work/audio/final_mix.wav)
+          echo "duration=$DUR" >> "$GITHUB_OUTPUT"
+          cd work && python3 scripts/qa_check.py "$DUR" ../out
+
+      - name: Upload Contact Sheet & QA Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contact-sheet-and-qa
+          path: |
+            out/contact_sheet.png
+            out/qa_report.json
+          retention-days: 7
+
+      - name: Render Full 3D Video (no captions)
+        if: inputs.mode == 'full'
+        run: |
+          cd work && python3 scripts/render_video.py audio/final_mix.wav ../out/final_short.mp4 "${{ inputs.quality }}" 30
+
+      - name: Upload Final 3D Video
+        if: inputs.mode == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-3d-studio-video
+          path: out/final_short.mp4
+          retention-days: 14
