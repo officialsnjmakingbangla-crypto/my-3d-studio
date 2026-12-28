@@ -1,110 +1,145 @@
-name: Render Unified 3D Studio
+name: Render Inkworks 10s 3D Demo
 
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "qa_only = fast contact sheet check | full = complete video render"
-        required: true
-        default: "qa_only"
-        type: choice
-        options:
-          - "qa_only"
-          - "full"
-      quality:
-        description: "Video resolution (only used when mode=full)"
-        required: true
-        default: "1080p"
-        type: choice
-        options:
-          - "1080p"
-          - "720p"
 
 jobs:
-  render:
+  demo:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 45
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Extract studio ZIP & fetch Three.js
-        id: prep
+      - name: Clone official Inkworks & install tools
         run: |
-          mkdir -p work out
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg p7zip-full
-          if [ -f "unified_3d_studio.7z" ]; then
-            7z x -y -owork unified_3d_studio.7z
-          elif [ -f "unified_3d_studio.zip" ]; then
-            unzip -q -o unified_3d_studio.zip -d work || 7z x -y -owork unified_3d_studio.zip
-          else
-            echo "ERROR: Upload unified_3d_studio.zip (or .7z) to the repo root first!"
-            exit 1
-          fi
-          echo "=== Extracted files ==="
-          find work -maxdepth 4
-          FOUND=$(find work -name "index.html" -path "*/studio/index.html" | head -n 1)
-          if [ -z "$FOUND" ]; then
-            echo "ERROR: studio/index.html not found inside ZIP!"
-            exit 1
-          fi
-          BASE=$(dirname "$(dirname "$FOUND")")
-          echo "base=$BASE" >> "$GITHUB_OUTPUT"
-          echo "Detected studio base: $BASE"
-          mkdir -p "$BASE/studio/vendor"
-          curl -fsSL "https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js" -o "$BASE/studio/vendor/three.min.js" \
-            || curl -fsSL "https://unpkg.com/three@0.147.0/build/three.min.js" -o "$BASE/studio/vendor/three.min.js"
-
-      - name: Install Python & Chromium dependencies
-        run: |
-          pip install -q playwright numpy scipy pillow edge-tts
+          sudo apt-get install -y -qq ffmpeg git
+          git clone --depth 1 https://github.com/Moh4696/inkworks-skill.git inkworks
+          pip install -q playwright numpy scipy pillow
           python -m playwright install --with-deps chromium
 
-      - name: Prepare voiceover & mix audio
+      - name: Record 10s Real 3D Inline-4 Engine Demo (9:16)
         run: |
-          BASE="${{ steps.prep.outputs.base }}"
-          mkdir -p "$BASE/voice" "$BASE/audio"
-          if [ -f "voice.wav" ]; then
-            ffmpeg -y -i voice.wav -ar 48000 -ac 1 "$BASE/voice/voice.wav"
-          elif [ -f "voice.mp3" ]; then
-            ffmpeg -y -i voice.mp3 -ar 48000 -ac 1 "$BASE/voice/voice.wav"
-          else
-            (cd "$BASE" && python3 scripts/generate_hindi_voice.py)
-          fi
-          (cd "$BASE" && python3 audio/mix.py voice/voice.wav audio/final_mix.wav)
+          mkdir -p out
+          cat << 'EOF' > record_demo.py
+          import io, os, subprocess, threading, time, math
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          import numpy as np
+          from PIL import Image, ImageDraw
+          from playwright.sync_api import sync_playwright
+          import wave
 
-      - name: Stage-1 QA & Contact Sheet Check
-        run: |
-          BASE="${{ steps.prep.outputs.base }}"
-          DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$BASE/audio/final_mix.wav")
-          (cd "$BASE" && python3 scripts/qa_check.py "$DUR" "$GITHUB_WORKSPACE/out")
+          KIT_DIR = os.path.abspath("inkworks/skills/inkworks/kit")
+          W, H, FPS, DUR = 720, 1280, 30, 10.0
+          TOTAL = int(FPS * DUR)
 
-      - name: Upload Contact Sheet & QA Report
-        if: always()
+          class QuietHandler(SimpleHTTPRequestHandler):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, directory=KIT_DIR, **kwargs)
+              def log_message(self, format, *args):
+                  pass
+
+          server = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+          port = server.server_address[1]
+          threading.Thread(target=server.serve_forever, daemon=True).start()
+          url = f"http://127.0.0.1:{port}/?m=engine&layout=figure"
+          print(f"Serving {url}")
+
+          # Clean inline-4 idle->rev->idle engine sound
+          sr = 48000
+          n = int(sr * DUR)
+          t = np.linspace(0, DUR, n, endpoint=False)
+          rpm = 850 + 2200 * np.exp(-((t - 5.2) / 1.9) ** 2)
+          fire_hz = rpm / 30.0
+          phase = 2 * math.pi * np.cumsum(fire_hz) / sr
+          sig = 0.35 * np.tanh(2.2 * np.sin(phase) + 0.8 * np.sin(2 * phase) + 0.4 * np.sin(3 * phase))
+          rng = np.random.default_rng(1)
+          sig += 0.06 * rng.standard_normal(n) * (0.4 + 0.6 * (rpm / 3050.0))
+          sig *= 0.80 / max(1e-6, np.max(np.abs(sig)))
+          pcm = np.int16(np.clip(sig, -1.0, 1.0) * 32767)
+          with wave.open("out/engine_sfx.wav", "wb") as wf:
+              wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(sr)
+              wf.writeframes(np.column_stack((pcm, pcm)).tobytes())
+
+          raw_mp4 = "out/raw.mp4"
+          ff = subprocess.Popen([
+              "ffmpeg", "-y", "-f", "image2pipe", "-vcodec", "png", "-r", str(FPS),
+              "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+              "-pix_fmt", "yuv420p", raw_mp4
+          ], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+          thumbs = []
+          step_t = max(1, TOTAL // 9)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(
+                  headless=True,
+                  args=[
+                      "--use-gl=angle",
+                      "--use-angle=swiftshader",
+                      "--enable-unsafe-swiftshader",
+                      "--ignore-gpu-blocklist",
+                      "--no-sandbox",
+                  ],
+              )
+              page = browser.new_page(viewport={"width": W, "height": H})
+              page.goto(url, wait_until="load", timeout=60000)
+              page.wait_for_timeout(3500)
+
+              # Gently zoom/orbit drag in the middle to show true 3D depth
+              t0 = time.time()
+              for i in range(TOTAL):
+                  if i == 90:
+                      page.mouse.move(W * 0.5, H * 0.45)
+                      page.mouse.down()
+                  elif 90 < i < 190:
+                      page.mouse.move(W * 0.5 + (i - 90) * 1.4, H * 0.45 - (i - 90) * 0.25)
+                  elif i == 190:
+                      page.mouse.up()
+
+                  png = page.screenshot(type="png")
+                  ff.stdin.write(png)
+
+                  if i % step_t == 0 and len(thumbs) < 9:
+                      img = Image.open(io.BytesIO(png)).convert("RGB").resize((360, 640), Image.Resampling.LANCZOS)
+                      d = ImageDraw.Draw(img)
+                      d.rectangle([8, 8, 130, 38], fill=(0, 0, 0))
+                      d.text((14, 15), f"t={i/FPS:.1f}s", fill=(255, 255, 255))
+                      thumbs.append(img)
+
+                  if (i + 1) % 30 == 0 or i + 1 == TOTAL:
+                      el = time.time() - t0
+                      print(f"Frame {i+1}/{TOTAL} ({(i+1)/TOTAL*100:.0f}%) | {(i+1)/max(0.01,el):.2f} fps", flush=True)
+              browser.close()
+
+          server.shutdown()
+          ff.stdin.close()
+          ff.wait()
+
+          sheet = Image.new("RGB", (360 * 3, 640 * 3), (245, 245, 245))
+          for idx, th in enumerate(thumbs):
+              r, c = divmod(idx, 3)
+              sheet.paste(th, (c * 360, r * 640))
+          sheet.save("out/inkworks_contact_sheet.png")
+
+          subprocess.run([
+              "ffmpeg", "-y", "-i", raw_mp4, "-i", "out/engine_sfx.wav",
+              "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+              "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
+              "out/inkworks_engine_10s_demo.mp4"
+          ], check=True)
+          print("DEMO READY:", os.path.getsize("out/inkworks_engine_10s_demo.mp4"))
+          EOF
+          python3 record_demo.py
+
+      - name: Upload 10s Demo Video & Contact Sheet
         uses: actions/upload-artifact@v4
         with:
-          name: contact-sheet-and-qa
+          name: inkworks-10s-demo
           path: |
-            out/contact_sheet.png
-            out/qa_report.json
-          retention-days: 7
-
-      - name: Render Full 3D Video (no captions)
-        if: inputs.mode == 'full'
-        run: |
-          BASE="${{ steps.prep.outputs.base }}"
-          (cd "$BASE" && python3 scripts/render_video.py audio/final_mix.wav "$GITHUB_WORKSPACE/out/final_short.mp4" "${{ inputs.quality }}" 30)
-
-      - name: Upload Final 3D Video
-        if: inputs.mode == 'full'
-        uses: actions/upload-artifact@v4
-        with:
-          name: final-3d-studio-video
-          path: out/final_short.mp4
+            out/inkworks_engine_10s_demo.mp4
+            out/inkworks_contact_sheet.png
           retention-days: 14
