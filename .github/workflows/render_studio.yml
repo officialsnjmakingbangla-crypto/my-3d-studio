@@ -33,7 +33,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Extract studio ZIP (auto handles .zip or Android .7z)
+      - name: Extract studio ZIP & fetch Three.js
+        id: prep
         run: |
           mkdir -p work out
           sudo apt-get update -qq
@@ -46,33 +47,43 @@ jobs:
             echo "ERROR: Upload unified_3d_studio.zip (or .7z) to the repo root first!"
             exit 1
           fi
-          mkdir -p work/studio/vendor
-          curl -fsSL "https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js" -o work/studio/vendor/three.min.js \
-            || curl -fsSL "https://unpkg.com/three@0.147.0/build/three.min.js" -o work/studio/vendor/three.min.js
+          echo "=== Extracted files ==="
+          find work -maxdepth 4
+          FOUND=$(find work -name "index.html" -path "*/studio/index.html" | head -n 1)
+          if [ -z "$FOUND" ]; then
+            echo "ERROR: studio/index.html not found inside ZIP!"
+            exit 1
+          fi
+          BASE=$(dirname "$(dirname "$FOUND")")
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "Detected studio base: $BASE"
+          mkdir -p "$BASE/studio/vendor"
+          curl -fsSL "https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js" -o "$BASE/studio/vendor/three.min.js" \
+            || curl -fsSL "https://unpkg.com/three@0.147.0/build/three.min.js" -o "$BASE/studio/vendor/three.min.js"
 
       - name: Install Python & Chromium dependencies
         run: |
           pip install -q playwright numpy scipy pillow edge-tts
           python -m playwright install --with-deps chromium
 
-      - name: Prepare voiceover (uses uploaded voice.mp3/wav, else free Hindi edge-tts)
+      - name: Prepare voiceover & mix audio
         run: |
-          mkdir -p work/voice work/audio
+          BASE="${{ steps.prep.outputs.base }}"
+          mkdir -p "$BASE/voice" "$BASE/audio"
           if [ -f "voice.wav" ]; then
-            ffmpeg -y -i voice.wav -ar 48000 -ac 1 work/voice/voice.wav
+            ffmpeg -y -i voice.wav -ar 48000 -ac 1 "$BASE/voice/voice.wav"
           elif [ -f "voice.mp3" ]; then
-            ffmpeg -y -i voice.mp3 -ar 48000 -ac 1 work/voice/voice.wav
+            ffmpeg -y -i voice.mp3 -ar 48000 -ac 1 "$BASE/voice/voice.wav"
           else
-            cd work && python3 scripts/generate_hindi_voice.py
+            (cd "$BASE" && python3 scripts/generate_hindi_voice.py)
           fi
-          cd work && python3 audio/mix.py voice/voice.wav audio/final_mix.wav
+          (cd "$BASE" && python3 audio/mix.py voice/voice.wav audio/final_mix.wav)
 
       - name: Stage-1 QA & Contact Sheet Check
-        id: qa
         run: |
-          DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 work/audio/final_mix.wav)
-          echo "duration=$DUR" >> "$GITHUB_OUTPUT"
-          cd work && python3 scripts/qa_check.py "$DUR" ../out
+          BASE="${{ steps.prep.outputs.base }}"
+          DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$BASE/audio/final_mix.wav")
+          (cd "$BASE" && python3 scripts/qa_check.py "$DUR" "$GITHUB_WORKSPACE/out")
 
       - name: Upload Contact Sheet & QA Report
         if: always()
@@ -87,7 +98,8 @@ jobs:
       - name: Render Full 3D Video (no captions)
         if: inputs.mode == 'full'
         run: |
-          cd work && python3 scripts/render_video.py audio/final_mix.wav ../out/final_short.mp4 "${{ inputs.quality }}" 30
+          BASE="${{ steps.prep.outputs.base }}"
+          (cd "$BASE" && python3 scripts/render_video.py audio/final_mix.wav "$GITHUB_WORKSPACE/out/final_short.mp4" "${{ inputs.quality }}" 30)
 
       - name: Upload Final 3D Video
         if: inputs.mode == 'full'
