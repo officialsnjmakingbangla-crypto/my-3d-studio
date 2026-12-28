@@ -1,13 +1,41 @@
-name: Render Inkworks 10s 3D Demo
+name: Render 3D Engine Studio (Pro 9:16)
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "qa_only = fast contact sheet | full = complete video render"
+        required: true
+        default: "full"
+        type: choice
+        options:
+          - "qa_only"
+          - "full"
+      quality:
+        description: "Resolution (720p is faster, 1080p is Full HD)"
+        required: true
+        default: "720p"
+        type: choice
+        options:
+          - "720p"
+          - "1080p"
+      show_labels:
+        description: "Show engineering part labels? (false = ultra-clean video)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 jobs:
-  demo:
+  render:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -18,23 +46,108 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg git
           git clone --depth 1 https://github.com/Moh4696/inkworks-skill.git inkworks
-          pip install -q playwright numpy scipy pillow
+          pip install -q playwright numpy scipy pillow edge-tts
           python -m playwright install --with-deps chromium
 
-      - name: Record 10s Real 3D Inline-4 Engine Demo (9:16)
+      - name: Prepare voiceover & soft ducked audio mix
         run: |
-          mkdir -p out
-          cat << 'EOF' > record_demo.py
-          import io, os, subprocess, threading, time, math
-          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          mkdir -p out voice
+          cat << 'EOF' > make_audio.py
+          import asyncio, math, os, subprocess, wave
           import numpy as np
+          from scipy.signal import butter, lfilter
+
+          SR = 48000
+          DEFAULT_SCRIPT = (
+              "क्या आपने कभी सोचा है कि कार का चार सिलेंडर इंजन आखिर काम कैसे करता है? "
+              "बोनट के अंदर ये चार पिस्टन एक साथ मिलकर गाड़ी को ताकत देते हैं। "
+              "सबसे पहले इंटेक स्ट्रोक में हवा और पेट्रोल का मिश्रण सिलेंडर के अंदर आता है। "
+              "फिर कंप्रेशन स्ट्रोक में पिस्टन ऊपर उठकर उसे तेजी से दबाता है। "
+              "इसके बाद स्पार्क प्लग से एक चिंगारी निकलती है, और पावर स्ट्रोक में जबरदस्त धमाका पिस्टन को नीचे धकेलता है। "
+              "अंत में एग्जॉस्ट स्ट्रोक में धुआं बाहर निकल जाता है। "
+              "यही चारों सिलेंडर बारी-बारी चलकर क्रैंकशाफ्ट और फ्लाईव्हील को घुमाते हैं, जिससे गाड़ी के पहिये दौड़ते हैं!"
+          )
+
+          async def make_tts():
+              import edge_tts
+              txt = open("SCRIPT_HI.txt", encoding="utf-8").read().strip() if os.path.exists("SCRIPT_HI.txt") else DEFAULT_SCRIPT
+              comm = edge_tts.Communicate(txt, voice="hi-IN-MadhurNeural", rate="+10%")
+              await comm.save("voice/tts.mp3")
+              subprocess.run(["ffmpeg", "-y", "-i", "voice/tts.mp3", "-ar", str(SR), "-ac", "1", "voice/voice.wav"],
+                             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+          if os.path.exists("voice.wav"):
+              subprocess.run(["ffmpeg", "-y", "-i", "voice.wav", "-ar", str(SR), "-ac", "1", "voice/voice.wav"],
+                             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              print("Using user voice.wav")
+          elif os.path.exists("voice.mp3"):
+              subprocess.run(["ffmpeg", "-y", "-i", "voice.mp3", "-ar", str(SR), "-ac", "1", "voice/voice.wav"],
+                             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              print("Using user voice.mp3")
+          else:
+              asyncio.run(make_tts())
+              print("Generated free Hindi edge-tts voice")
+
+          with wave.open("voice/voice.wav", "rb") as wf:
+              raw = wf.readframes(wf.getnframes())
+          voice = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+          n = len(voice)
+          dur = n / SR
+          t = np.linspace(0, dur, n, endpoint=False)
+
+          # Warm low-passed inline-4 engine hum (soft & natural, zero harsh buzz)
+          rpm = 820 + 680 * (0.5 + 0.5 * np.sin(2 * math.pi * t / max(1.0, dur) - math.pi / 2))
+          phase = 2 * math.pi * np.cumsum(rpm / 30.0) / SR
+          raw_eng = 0.5 * np.sin(phase) + 0.25 * np.sin(2 * phase) + 0.12 * np.sin(3 * phase)
+          b, a = butter(3, 280 / (SR / 2), btype="low")
+          soft_eng = lfilter(b, a, raw_eng) * 0.16
+
+          # Subtle warm ambient pad
+          pad = 0.038 * np.sin(2 * math.pi * 110.0 * t) + 0.022 * np.sin(2 * math.pi * 164.81 * t)
+          pad *= 0.78 + 0.22 * np.sin(2 * math.pi * 0.5 * t)
+
+          # Soft ducking under speech so Hindi voice stays crystal clear
+          win = int(0.18 * SR)
+          env = np.convolve(np.abs(voice), np.ones(win) / win, mode="same")
+          duck = np.clip(1.0 - env * 3.0, 0.25, 1.0)
+
+          mix = voice * 1.0 + (soft_eng + pad) * duck
+          fade = min(int(0.4 * SR), n // 6)
+          mix[:fade] *= np.linspace(0, 1, fade)
+          mix[-fade:] *= np.linspace(1, 0, fade)
+
+          peak = np.max(np.abs(mix))
+          if peak > 0:
+              mix = mix / peak * 0.88
+          pcm = np.int16(np.clip(mix, -1.0, 1.0) * 32767)
+          with wave.open("out/final_mix.wav", "wb") as wf:
+              wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(SR)
+              wf.writeframes(np.column_stack((pcm, pcm)).tobytes())
+          print(f"Audio ready: {dur:.2f}s")
+          EOF
+          python3 make_audio.py
+
+      - name: Render Clean UI-Free 3D Inkworks Video (9:16)
+        run: |
+          cat << 'EOF' > render_clean.py
+          import io, os, subprocess, sys, threading, time, math
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
           from PIL import Image, ImageDraw
           from playwright.sync_api import sync_playwright
-          import wave
 
+          MODE = "${{ inputs.mode }}"
+          QUALITY = "${{ inputs.quality }}"
+          SHOW_LABELS = "${{ inputs.show_labels }}" == "true"
+          W, H = (1080, 1920) if QUALITY == "1080p" else (720, 1280)
+          FPS = 30
           KIT_DIR = os.path.abspath("inkworks/skills/inkworks/kit")
-          W, H, FPS, DUR = 720, 1280, 30, 10.0
-          TOTAL = int(FPS * DUR)
+
+          dur = float(subprocess.check_output(
+              ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+               "-of", "default=noprint_wrappers=1:nokey=1", "out/final_mix.wav"], text=True
+          ).strip())
+          TOTAL = max(30, int(round(dur * FPS)))
+          print(f"Mode={MODE} | {W}x{H} @ {FPS}fps | {dur:.2f}s ({TOTAL} frames) | labels={SHOW_LABELS}")
 
           class QuietHandler(SimpleHTTPRequestHandler):
               def __init__(self, *args, **kwargs):
@@ -46,34 +159,30 @@ jobs:
           port = server.server_address[1]
           threading.Thread(target=server.serve_forever, daemon=True).start()
           url = f"http://127.0.0.1:{port}/?m=engine&layout=figure"
-          print(f"Serving {url}")
 
-          # Clean inline-4 idle->rev->idle engine sound
-          sr = 48000
-          n = int(sr * DUR)
-          t = np.linspace(0, DUR, n, endpoint=False)
-          rpm = 850 + 2200 * np.exp(-((t - 5.2) / 1.9) ** 2)
-          fire_hz = rpm / 30.0
-          phase = 2 * math.pi * np.cumsum(fire_hz) / sr
-          sig = 0.35 * np.tanh(2.2 * np.sin(phase) + 0.8 * np.sin(2 * phase) + 0.4 * np.sin(3 * phase))
-          rng = np.random.default_rng(1)
-          sig += 0.06 * rng.standard_normal(n) * (0.4 + 0.6 * (rpm / 3050.0))
-          sig *= 0.80 / max(1e-6, np.max(np.abs(sig)))
-          pcm = np.int16(np.clip(sig, -1.0, 1.0) * 32767)
-          with wave.open("out/engine_sfx.wav", "wb") as wf:
-              wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(sr)
-              wf.writeframes(np.column_stack((pcm, pcm)).tobytes())
-
-          raw_mp4 = "out/raw.mp4"
-          ff = subprocess.Popen([
-              "ffmpeg", "-y", "-f", "image2pipe", "-vcodec", "png", "-r", str(FPS),
-              "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-              "-pix_fmt", "yuv420p", raw_mp4
-          ], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+          HIDE_CSS = """
+          header, footer, .controls, .ctrl, .bar, .toolbar, .hud, .status, .title, .chip, .chips,
+          .pills, .sliders, .btn, button, input, label, select, [class*="ctrl"], [class*="bar"],
+          [class*="head"], [class*="title"], [class*="status"], [class*="readout"], [class*="strip"],
+          [class*="panel"], [class*="legend"], [class*="footer"], [class*="top"] {
+            display: none !important;
+            opacity: 0 !important;
+            visibility: hidden !important;
+          }
+          """
+          if not SHOW_LABELS:
+              HIDE_CSS += """
+              .label, .labels, .tag, .tags, .callout, .balloon, [class*="label"], [class*="tag"], [class*="callout"] {
+                display: none !important;
+                opacity: 0 !important;
+              }
+              """
+          HIDE_CSS += """
+          html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; background: #f4f6f8 !important; }
+          canvas { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; }
+          """
 
           thumbs = []
-          step_t = max(1, TOTAL // 9)
-
           with sync_playwright() as p:
               browser = p.chromium.launch(
                   headless=True,
@@ -87,59 +196,100 @@ jobs:
               )
               page = browser.new_page(viewport={"width": W, "height": H})
               page.goto(url, wait_until="load", timeout=60000)
-              page.wait_for_timeout(3500)
+              page.wait_for_timeout(3000)
 
-              # Gently zoom/orbit drag in the middle to show true 3D depth
-              t0 = time.time()
-              for i in range(TOTAL):
-                  if i == 90:
-                      page.mouse.move(W * 0.5, H * 0.45)
-                      page.mouse.down()
-                  elif 90 < i < 190:
-                      page.mouse.move(W * 0.5 + (i - 90) * 1.4, H * 0.45 - (i - 90) * 0.25)
-                  elif i == 190:
-                      page.mouse.up()
+              if not SHOW_LABELS:
+                  try:
+                      cb = page.locator("label:has-text('Labels') input, input[type='checkbox']").nth(2)
+                      if cb.is_visible() and cb.is_checked():
+                          cb.click()
+                  except Exception:
+                      pass
 
-                  png = page.screenshot(type="png")
-                  ff.stdin.write(png)
+              page.add_style_tag(content=HIDE_CSS)
+              page.wait_for_timeout(500)
 
-                  if i % step_t == 0 and len(thumbs) < 9:
+              if MODE == "qa_only":
+                  fracs = [0.02, 0.14, 0.26, 0.38, 0.50, 0.62, 0.74, 0.86, 0.96]
+                  for idx, fr in enumerate(fracs):
+                      page.wait_for_timeout(250)
+                      png = page.screenshot(type="png")
                       img = Image.open(io.BytesIO(png)).convert("RGB").resize((360, 640), Image.Resampling.LANCZOS)
                       d = ImageDraw.Draw(img)
-                      d.rectangle([8, 8, 130, 38], fill=(0, 0, 0))
-                      d.text((14, 15), f"t={i/FPS:.1f}s", fill=(255, 255, 255))
+                      d.rectangle([8, 8, 155, 38], fill=(0, 0, 0))
+                      d.text((14, 15), f"#{idx+1} t={fr*dur:.1f}s", fill=(255, 255, 255))
                       thumbs.append(img)
+                  browser.close()
+                  server.shutdown()
+              else:
+                  raw_mp4 = "out/raw.mp4"
+                  ff = subprocess.Popen([
+                      "ffmpeg", "-y", "-f", "image2pipe", "-vcodec", "png", "-r", str(FPS),
+                      "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                      "-pix_fmt", "yuv420p", raw_mp4
+                  ], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-                  if (i + 1) % 30 == 0 or i + 1 == TOTAL:
-                      el = time.time() - t0
-                      print(f"Frame {i+1}/{TOTAL} ({(i+1)/TOTAL*100:.0f}%) | {(i+1)/max(0.01,el):.2f} fps", flush=True)
-              browser.close()
+                  step_t = max(1, TOTAL // 9)
+                  t0 = time.time()
+                  cx, cy = W * 0.5, H * 0.48
+                  dragging = False
 
-          server.shutdown()
-          ff.stdin.close()
-          ff.wait()
+                  for i in range(TOTAL):
+                      u = i / max(1, TOTAL - 1)
+                      if i == 15:
+                          page.mouse.move(cx, cy)
+                          page.mouse.down()
+                          dragging = True
+                      elif dragging and i < TOTAL - 15:
+                          dx = math.sin(u * math.pi * 2.0) * (W * 0.19)
+                          dy = math.sin(u * math.pi * 1.5) * (H * 0.04)
+                          page.mouse.move(cx + dx, cy + dy)
+                      elif i == TOTAL - 15 and dragging:
+                          page.mouse.up()
+                          dragging = False
 
-          sheet = Image.new("RGB", (360 * 3, 640 * 3), (245, 245, 245))
+                      png = page.screenshot(type="png")
+                      ff.stdin.write(png)
+
+                      if i % step_t == 0 and len(thumbs) < 9:
+                          img = Image.open(io.BytesIO(png)).convert("RGB").resize((360, 640), Image.Resampling.LANCZOS)
+                          d = ImageDraw.Draw(img)
+                          d.rectangle([8, 8, 130, 38], fill=(0, 0, 0))
+                          d.text((14, 15), f"t={i/FPS:.1f}s", fill=(255, 255, 255))
+                          thumbs.append(img)
+
+                      if (i + 1) % 60 == 0 or i + 1 == TOTAL:
+                          el = time.time() - t0
+                          rate = (i + 1) / max(0.01, el)
+                          eta = (TOTAL - i - 1) / max(0.01, rate)
+                          print(f"Frame {i+1}/{TOTAL} ({(i+1)/TOTAL*100:.0f}%) | {rate:.2f} fps | ETA {eta/60:.1f} min", flush=True)
+
+                  browser.close()
+                  server.shutdown()
+                  ff.stdin.close()
+                  ff.wait()
+
+                  subprocess.run([
+                      "ffmpeg", "-y", "-i", raw_mp4, "-i", "out/final_mix.wav",
+                      "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                      "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
+                      "out/final_short.mp4"
+                  ], check=True)
+                  print("FINAL VIDEO READY:", round(os.path.getsize("out/final_short.mp4") / (1024*1024), 2), "MB")
+
+          sheet = Image.new("RGB", (360 * 3, 640 * 3), (244, 246, 248))
           for idx, th in enumerate(thumbs):
               r, c = divmod(idx, 3)
               sheet.paste(th, (c * 360, r * 640))
-          sheet.save("out/inkworks_contact_sheet.png")
-
-          subprocess.run([
-              "ffmpeg", "-y", "-i", raw_mp4, "-i", "out/engine_sfx.wav",
-              "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-              "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
-              "out/inkworks_engine_10s_demo.mp4"
-          ], check=True)
-          print("DEMO READY:", os.path.getsize("out/inkworks_engine_10s_demo.mp4"))
+          sheet.save("out/contact_sheet.png")
           EOF
-          python3 record_demo.py
+          python3 render_clean.py
 
-      - name: Upload 10s Demo Video & Contact Sheet
+      - name: Upload Contact Sheet & Final Video
         uses: actions/upload-artifact@v4
         with:
-          name: inkworks-10s-demo
+          name: final-3d-engine-short
           path: |
-            out/inkworks_engine_10s_demo.mp4
-            out/inkworks_contact_sheet.png
+            out/contact_sheet.png
+            out/final_short.mp4
           retention-days: 14
